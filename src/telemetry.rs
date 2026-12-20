@@ -1,24 +1,18 @@
-use crate::privileges::{to_wide, OwnedHandle};
+use crate::privileges::to_wide;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr};
 use std::mem::{size_of, zeroed};
-use windows_sys::Win32::Foundation::{GetLastError, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
+use std::sync::OnceLock;
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows_sys::Win32::System::ProcessStatus::{
-    GetPerformanceInfo, GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
-    PROCESS_MEMORY_COUNTERS_EX,
-};
+use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
-};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
+const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
 const SYSTEM_MEMORY_LIST_INFORMATION_CLASS: u32 = 80;
+const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
 
 type NtQuerySystemInformationFn = unsafe extern "system" fn(
     system_information_class: u32,
@@ -26,6 +20,21 @@ type NtQuerySystemInformationFn = unsafe extern "system" fn(
     system_information_length: u32,
     return_length: *mut u32,
 ) -> i32;
+
+static NT_QUERY_SYS_INFO: OnceLock<Option<NtQuerySystemInformationFn>> = OnceLock::new();
+
+fn nt_query_system_information() -> Option<NtQuerySystemInformationFn> {
+    *NT_QUERY_SYS_INFO.get_or_init(|| unsafe {
+        let ntdll_name = to_wide("ntdll.dll");
+        let ntdll = GetModuleHandleW(ntdll_name.as_ptr());
+        if ntdll.is_null() {
+            return None;
+        }
+        let proc_name = CStr::from_bytes_with_nul_unchecked(b"NtQuerySystemInformation\0");
+        let proc_addr = GetProcAddress(ntdll, proc_name.as_ptr().cast::<u8>())?;
+        Some(std::mem::transmute::<_, NtQuerySystemInformationFn>(proc_addr))
+    })
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -101,12 +110,134 @@ pub struct ProcessMemoryInfo {
     pub pid: u32,
     pub name: String,
     pub working_set_bytes: u64,
+    pub private_working_set_bytes: u64,
     pub private_bytes: u64,
     pub page_fault_count: u32,
 }
 
-/// Captures system-wide physical memory, commit charge, and (when permitted) page list breakdown.
+/// Reusable single-syscall process scanner using `NtQuerySystemInformation(SystemProcessInformation)`.
+/// Avoids ToolHelp snapshots and hundreds of per-PID `OpenProcess` calls.
+pub struct SystemScanner {
+    /// 8-byte aligned scratch buffer reused across scans.
+    buffer: Vec<u64>,
+}
+
+impl Default for SystemScanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemScanner {
+    pub fn new() -> Self {
+        // Pre-allocate ~384 KiB (enough for ~400-500 processes in one syscall without resizing).
+        Self {
+            buffer: vec![0u64; (384 * 1024) / size_of::<u64>()],
+        }
+    }
+
+    /// Scans all processes in a single NT kernel call, filling `out` (sorted by working set desc)
+    /// and returning whether Windows `Memory Compression` is active.
+    pub fn scan_processes_into(&mut self, out: &mut Vec<ProcessMemoryInfo>) -> Result<bool, String> {
+        let nt_query = nt_query_system_information()
+            .ok_or_else(|| "NtQuerySystemInformation unavailable".to_string())?;
+
+        loop {
+            let cap_bytes = (self.buffer.len() * size_of::<u64>()) as u32;
+            let mut returned = 0u32;
+            let status = unsafe {
+                nt_query(
+                    SYSTEM_PROCESS_INFORMATION_CLASS,
+                    self.buffer.as_mut_ptr().cast::<c_void>(),
+                    cap_bytes,
+                    &mut returned,
+                )
+            };
+
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                let target_bytes = (returned as usize).saturating_add(32 * 1024);
+                let target_u64s = target_bytes.div_ceil(size_of::<u64>());
+                if self.buffer.len() < target_u64s {
+                    self.buffer.resize(target_u64s, 0);
+                }
+                continue;
+            }
+
+            if status != 0 {
+                return Err(format!(
+                    "NtQuerySystemInformation(SystemProcessInformation) failed: NTSTATUS 0x{status:08X}"
+                ));
+            }
+            break;
+        }
+
+        out.clear();
+        let mut compression_active = false;
+        let base = self.buffer.as_ptr().cast::<u8>();
+        let buf_bytes = self.buffer.len() * size_of::<u64>();
+        let mut offset: usize = 0;
+
+        #[cfg(target_pointer_width = "64")]
+        unsafe {
+            while offset + 0xD0 <= buf_bytes {
+                let node = base.add(offset);
+                let next_offset = *(node.add(0x00) as *const u32) as usize;
+                let ws_private = *(node.add(0x08) as *const u64);
+                let name_len_bytes = *(node.add(0x38) as *const u16) as usize;
+                let name_ptr = *(node.add(0x40) as *const *const u16);
+                let pid = (*(node.add(0x50) as *const usize)) as u32;
+                let page_faults = *(node.add(0x80) as *const u32);
+                let working_set = *(node.add(0x90) as *const usize) as u64;
+                let private_bytes = *(node.add(0xC8) as *const usize) as u64;
+
+                let name = if name_len_bytes >= 2 && !name_ptr.is_null() {
+                    let chars = name_len_bytes / 2;
+                    let slice = std::slice::from_raw_parts(name_ptr, chars);
+                    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                    String::from_utf16_lossy(&slice[..end])
+                } else if pid == 0 {
+                    "System Idle Process".to_string()
+                } else {
+                    format!("pid-{pid}")
+                };
+
+                if name.eq_ignore_ascii_case("Memory Compression") {
+                    compression_active = true;
+                }
+
+                if pid > 4 {
+                    out.push(ProcessMemoryInfo {
+                        pid,
+                        name,
+                        working_set_bytes: working_set,
+                        private_working_set_bytes: ws_private,
+                        private_bytes,
+                        page_fault_count: page_faults,
+                    });
+                }
+
+                if next_offset == 0 {
+                    break;
+                }
+                offset = offset.saturating_add(next_offset);
+            }
+        }
+
+        out.sort_unstable_by(|a, b| b.working_set_bytes.cmp(&a.working_set_bytes));
+        Ok(compression_active)
+    }
+}
+
+/// Captures system-wide physical memory, commit charge, compression status, and page list breakdown.
 pub fn capture_system_memory() -> Result<SystemMemorySnapshot, String> {
+    let mut scanner = SystemScanner::new();
+    let mut scratch = Vec::new();
+    let compression = scanner.scan_processes_into(&mut scratch).unwrap_or(false);
+    capture_system_memory_fast(compression)
+}
+
+/// Fast path when `memory_compression_active` was already discovered by a persistent `SystemScanner`.
+pub fn capture_system_memory_fast(memory_compression_active: bool) -> Result<SystemMemorySnapshot, String> {
     let mem_status = unsafe {
         let mut ms: MEMORYSTATUSEX = zeroed();
         ms.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
@@ -133,7 +264,6 @@ pub fn capture_system_memory() -> Result<SystemMemorySnapshot, String> {
 
     let page_size = perf_info.PageSize as u64;
     let memory_lists = query_memory_list_breakdown(page_size).ok();
-    let memory_compression_active = is_memory_compression_running();
 
     Ok(SystemMemorySnapshot {
         total_physical_bytes: mem_status.ullTotalPhys,
@@ -151,51 +281,12 @@ pub fn capture_system_memory() -> Result<SystemMemorySnapshot, String> {
     })
 }
 
-/// Checks whether the Windows kernel "Memory Compression" system process is active.
-pub fn is_memory_compression_running() -> bool {
-    unsafe {
-        let snapshot: HANDLE = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
-            return false;
-        }
-        let _guard = OwnedHandle(snapshot);
-
-        let mut entry: PROCESSENTRY32W = zeroed();
-        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snapshot, &mut entry) == 0 {
-            return false;
-        }
-
-        loop {
-            let name = utf16_slice_to_string(&entry.szExeFile);
-            if name.eq_ignore_ascii_case("Memory Compression") {
-                return true;
-            }
-            if Process32NextW(snapshot, &mut entry) == 0 {
-                break;
-            }
-        }
-    }
-    false
-}
-
 /// Queries `NtQuerySystemInformation(SystemMemoryListInformation)` to inspect Standby/Modified/Free lists.
-/// Note: requires `SeProfileSingleProcessPrivilege` (typically Administrator).
 fn query_memory_list_breakdown(page_size: u64) -> Result<MemoryListBreakdown, String> {
+    let nt_query = nt_query_system_information()
+        .ok_or_else(|| "NtQuerySystemInformation unavailable".to_string())?;
+
     unsafe {
-        let ntdll_name = to_wide("ntdll.dll");
-        let ntdll = GetModuleHandleW(ntdll_name.as_ptr());
-        if ntdll.is_null() {
-            return Err("Failed to locate ntdll.dll".to_string());
-        }
-
-        let proc_name = CStr::from_bytes_with_nul_unchecked(b"NtQuerySystemInformation\0");
-        let proc_addr = GetProcAddress(ntdll, proc_name.as_ptr().cast::<u8>());
-        let Some(func) = proc_addr else {
-            return Err("NtQuerySystemInformation not found in ntdll.dll".to_string());
-        };
-        let nt_query: NtQuerySystemInformationFn = std::mem::transmute(func);
-
         let mut info = SystemMemoryListInformation::default();
         let mut ret_len = 0u32;
         let status = nt_query(
@@ -206,7 +297,9 @@ fn query_memory_list_breakdown(page_size: u64) -> Result<MemoryListBreakdown, St
         );
 
         if status != 0 {
-            return Err(format!("NtQuerySystemInformation failed: NTSTATUS 0x{status:08X}"));
+            return Err(format!(
+                "NtQuerySystemInformation failed: NTSTATUS 0x{status:08X}"
+            ));
         }
 
         let mut standby_by_priority_bytes = [0u64; 8];
@@ -244,90 +337,12 @@ pub fn foreground_pid() -> Option<u32> {
     }
 }
 
-/// Enumerates accessible processes along with their Working Set and Private Bytes.
+/// One-shot convenience wrapper around `SystemScanner`.
 pub fn list_processes_by_memory() -> Result<Vec<ProcessMemoryInfo>, String> {
-    unsafe {
-        let snapshot: HANDLE = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
-            return Err(format!(
-                "CreateToolhelp32Snapshot failed with Win32 error {}",
-                GetLastError()
-            ));
-        }
-        let _snap_guard = OwnedHandle(snapshot);
-
-        let mut entry: PROCESSENTRY32W = zeroed();
-        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-
-        if Process32FirstW(snapshot, &mut entry) == 0 {
-            return Err(format!(
-                "Process32FirstW failed with Win32 error {}",
-                GetLastError()
-            ));
-        }
-
-        let mut results = Vec::new();
-        loop {
-            let pid = entry.th32ProcessID;
-            if pid > 4 {
-                let name = utf16_slice_to_string(&entry.szExeFile);
-                if let Some((ws, priv_bytes, faults)) = read_process_counters(pid) {
-                    results.push(ProcessMemoryInfo {
-                        pid,
-                        name,
-                        working_set_bytes: ws,
-                        private_bytes: priv_bytes,
-                        page_fault_count: faults,
-                    });
-                }
-            }
-
-            if Process32NextW(snapshot, &mut entry) == 0 {
-                break;
-            }
-        }
-
-        results.sort_by(|a, b| b.working_set_bytes.cmp(&a.working_set_bytes));
-        Ok(results)
-    }
-}
-
-fn read_process_counters(pid: u32) -> Option<(u64, u64, u32)> {
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid);
-        let handle = if handle.is_null() {
-            // Fallback to limited query only if VM_READ is denied.
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-        } else {
-            handle
-        };
-        if handle.is_null() {
-            return None;
-        }
-        let _guard = OwnedHandle(handle);
-
-        let mut counters: PROCESS_MEMORY_COUNTERS_EX = zeroed();
-        counters.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-        let ok = GetProcessMemoryInfo(
-            handle,
-            (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
-            counters.cb,
-        );
-        if ok == 0 {
-            return None;
-        }
-
-        Some((
-            counters.WorkingSetSize as u64,
-            counters.PrivateUsage as u64,
-            counters.PageFaultCount,
-        ))
-    }
-}
-
-fn utf16_slice_to_string(buf: &[u16]) -> String {
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..end])
+    let mut scanner = SystemScanner::new();
+    let mut procs = Vec::with_capacity(512);
+    scanner.scan_processes_into(&mut procs)?;
+    Ok(procs)
 }
 
 /// Tracks per-PID private memory history to flag steady, non-shrinking memory growth (potential leaks).
@@ -335,6 +350,7 @@ fn utf16_slice_to_string(buf: &[u16]) -> String {
 pub struct LeakDetector {
     history: HashMap<u32, (String, Vec<u64>)>,
     last_alerted: HashMap<u32, u64>,
+    flagged_pids: HashMap<u32, u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -347,6 +363,10 @@ pub struct LeakWarning {
 }
 
 impl LeakDetector {
+    pub fn is_flagged(&self, pid: u32) -> bool {
+        self.flagged_pids.contains_key(&pid)
+    }
+
     pub fn record_and_detect(
         &mut self,
         processes: &[ProcessMemoryInfo],
@@ -367,6 +387,7 @@ impl LeakDetector {
             if entry.0 != proc_info.name {
                 entry.0 = proc_info.name.clone();
                 entry.1.clear();
+                self.flagged_pids.remove(&proc_info.pid);
             }
 
             entry.1.push(proc_info.private_bytes);
@@ -379,13 +400,13 @@ impl LeakDetector {
                 let last = entry.1[window - 1];
                 let growth = last.saturating_sub(first);
 
-                // Count steps where private memory did not drop significantly (allow tiny 1 MiB jitter).
                 let non_decreasing = entry
                     .1
                     .windows(2)
                     .all(|w| w[1] + (1024 * 1024) >= w[0]);
 
                 if non_decreasing && growth >= growth_threshold_bytes {
+                    self.flagged_pids.insert(proc_info.pid, growth);
                     let prev_alert = self.last_alerted.get(&proc_info.pid).copied().unwrap_or(0);
                     if last >= prev_alert + growth_threshold_bytes {
                         self.last_alerted.insert(proc_info.pid, last);
@@ -403,6 +424,7 @@ impl LeakDetector {
 
         self.history.retain(|pid, _| active_pids.contains_key(pid));
         self.last_alerted.retain(|pid, _| active_pids.contains_key(pid));
+        self.flagged_pids.retain(|pid, _| active_pids.contains_key(pid));
         warnings
     }
 }

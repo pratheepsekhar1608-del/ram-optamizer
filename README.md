@@ -1,6 +1,12 @@
-# ram-optimizer
+# ram-optimizer (v1.2.0)
 
-A lightweight, native Windows RAM monitor, leak detector, and macOS-style memory pressure optimizer written in Rust.
+An ultra-lean, native Windows RAM monitor, leak detector, and macOS-style memory pressure optimizer written in Rust.
+
+## What's New in v1.2.0
+
+- **Double-Buffered Dark Win32 Dashboard (`tray` / double-click `.exe`):** Flicker-free live window showing segmented Active/Standby/Free RAM bar, Commit Charge, Memory Compression status, top live app memory consumers (`ACTIVE` / `NAPPED` / `LEAK!`), and **Turbo Clean** / **Auto-Optimize** / **Hide to Tray** / **Quit** controls.
+- **Single-Syscall Junk & Process Scanner:** Replaced ToolHelp + per-PID `OpenProcess` loops with a single-call `NtQuerySystemInformation(SystemProcessInformation)` scanner using a reused buffer, cutting scan latency to a couple milliseconds.
+- **Smaller Footprint:** `panic = "abort"`, fat LTO, zero `ctrlc` overhead, and self working-set trimming (`EmptyWorkingSet(GetCurrentProcess())`) keep both disk size and own RAM usage minimal.
 
 ## How It Imitates macOS Memory Management on Windows
 

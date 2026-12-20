@@ -106,15 +106,19 @@ impl OptimizerConfig {
             .map_err(|e| format!("Failed to write config {}: {e}", path.display()))
     }
 
-    /// Returns true if the process name matches a critical OS process or user exclusion.
+    /// Returns true if the process name matches a critical OS process or user exclusion
+    /// without allocating on the hot path.
     pub fn is_excluded(&self, process_name: &str) -> bool {
-        let lower = process_name.trim().to_ascii_lowercase();
-        if SYSTEM_PROTECTED_PROCESSES.iter().any(|&p| p == lower) {
+        let trimmed = process_name.trim();
+        if SYSTEM_PROTECTED_PROCESSES
+            .iter()
+            .any(|&p| trimmed.eq_ignore_ascii_case(p))
+        {
             return true;
         }
         self.user_exclusions
             .iter()
-            .any(|u| u.trim().eq_ignore_ascii_case(&lower))
+            .any(|u| trimmed.eq_ignore_ascii_case(u.trim()))
     }
 }
 

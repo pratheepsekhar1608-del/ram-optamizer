@@ -3,19 +3,45 @@ use crate::optimizer::{
     execute_memory_list_command, restore_process_priority, set_process_app_nap,
     trim_single_process, AppNapTier, MemoryListCommand,
 };
-use crate::privileges::is_elevated;
+use crate::privileges::{is_elevated, trim_self_working_set};
 use crate::telemetry::{
-    capture_system_memory, foreground_pid, format_bytes, list_processes_by_memory, LeakDetector,
-    MemoryPressure, SystemMemorySnapshot,
+    capture_system_memory_fast, foreground_pid, format_bytes, LeakDetector, MemoryPressure,
+    ProcessMemoryInfo, SystemMemorySnapshot, SystemScanner,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Shared lightweight state published by the background monitor for the UI.
+#[derive(Debug, Clone)]
+pub struct SharedMonitorState {
+    pub snapshot: Option<SystemMemorySnapshot>,
+    pub pressure: MemoryPressure,
+    pub top_processes: Vec<ProcessMemoryInfo>,
+    pub napped_pids: HashSet<u32>,
+    pub leak_pids: HashSet<u32>,
+    pub scan_duration_us: u64,
+    pub last_auto_note: String,
+}
+
+impl Default for SharedMonitorState {
+    fn default() -> Self {
+        Self {
+            snapshot: None,
+            pressure: MemoryPressure::Green,
+            top_processes: Vec::new(),
+            napped_pids: HashSet::new(),
+            leak_pids: HashSet::new(),
+            scan_duration_us: 0,
+            last_auto_note: String::new(),
+        }
+    }
+}
 
 /// Classifies system memory pressure like macOS (Green / Yellow / Red) using both
 /// Available RAM % and Commit Charge %.
@@ -75,7 +101,7 @@ impl Logger {
     }
 }
 
-static CTRL_STOP_FLAG: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+static CTRL_STOP_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
     if let Some(flag) = CTRL_STOP_FLAG.get() {
@@ -102,11 +128,10 @@ pub fn run_watch_loop(
             return Err("Failed to register console Ctrl+C handler".to_string());
         }
     }
-    run_watch_loop_with_signal(config, verbose, silent, log_file, running, None)
+    run_watch_loop_with_signal(config, verbose, silent, log_file, running, None, None)
 }
 
-/// Runs the macOS-inspired background monitor loop driven by an external `running` flag
-/// and optional `active_gate` (pauses automatic trimming/napping when `false`).
+/// Runs the fast single-syscall background monitor loop with optional pause gate and shared UI state.
 pub fn run_watch_loop_with_signal(
     config: &OptimizerConfig,
     verbose: bool,
@@ -114,14 +139,14 @@ pub fn run_watch_loop_with_signal(
     log_file: Option<PathBuf>,
     running: Arc<AtomicBool>,
     active_gate: Option<Arc<AtomicBool>>,
+    shared_state: Option<Arc<Mutex<SharedMonitorState>>>,
 ) -> Result<(), String> {
-
     let mut logger = Logger::new(log_file.as_ref(), silent)?;
     let elevated = is_elevated();
     let self_pid = std::process::id();
 
     logger.log(&format!(
-        "ram-optimizer watch started (poll={}s, yellow_avail<{:.0}%, red_avail<{:.0}%, app_nap={}, standby_purge={}, admin={})",
+        "ram-optimizer v1.2 watch started (poll={}s, yellow_avail<{:.0}%, red_avail<{:.0}%, app_nap={}, standby_purge={}, admin={})",
         config.poll_interval_secs,
         config.yellow_available_ram_percent,
         config.red_available_ram_percent,
@@ -130,12 +155,19 @@ pub fn run_watch_loop_with_signal(
         if elevated { "yes" } else { "no" }
     ));
 
+    let mut scanner = SystemScanner::new();
+    let mut processes: Vec<ProcessMemoryInfo> = Vec::with_capacity(512);
     let mut leak_detector = LeakDetector::default();
     let mut last_foreground_seen: HashMap<u32, Instant> = HashMap::new();
     let mut napped_pids: HashSet<u32> = HashSet::new();
+    let mut alive_pids: HashSet<u32> = HashSet::with_capacity(512);
     let mut last_clean: Option<Instant> = None;
+    let mut last_auto_note = String::new();
     let mut prev_pressure = MemoryPressure::Green;
     let poll_step = Duration::from_secs(config.poll_interval_secs.max(1));
+
+    // Keep our own initial working set small.
+    trim_self_working_set();
 
     while running.load(Ordering::SeqCst) {
         let auto_enabled = active_gate
@@ -143,35 +175,34 @@ pub fn run_watch_loop_with_signal(
             .map(|g| g.load(Ordering::SeqCst))
             .unwrap_or(true);
 
-        if !auto_enabled {
-            if !napped_pids.is_empty() {
-                for pid in napped_pids.drain() {
-                    restore_process_priority(pid);
-                }
-            }
-            let deadline = Instant::now() + poll_step;
-            while running.load(Ordering::SeqCst) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(250));
-            }
-            continue;
-        }
-
         let now = Instant::now();
         let fg_pid = foreground_pid();
 
-        // Instant foreground responsiveness: if the user switched back to a napped app, restore it immediately.
-        if let Some(fg) = fg_pid {
-            last_foreground_seen.insert(fg, now);
-            if napped_pids.remove(&fg) {
-                restore_process_priority(fg);
-                if verbose {
-                    logger.log(&format!("[app-nap] Restored foreground PID {fg} to normal priority"));
+        if auto_enabled {
+            if let Some(fg) = fg_pid {
+                last_foreground_seen.insert(fg, now);
+                if napped_pids.remove(&fg) {
+                    restore_process_priority(fg);
+                    if verbose {
+                        logger.log(&format!(
+                            "[app-nap] Restored foreground PID {fg} to normal priority"
+                        ));
+                    }
                 }
+            }
+        } else if !napped_pids.is_empty() {
+            for pid in napped_pids.drain() {
+                restore_process_priority(pid);
             }
         }
 
-        if let Ok(snapshot) = capture_system_memory() {
+        let scan_start = Instant::now();
+        let compression = scanner.scan_processes_into(&mut processes).unwrap_or(false);
+        let scan_duration_us = scan_start.elapsed().as_micros() as u64;
+
+        if let Ok(snapshot) = capture_system_memory_fast(compression) {
             let pressure = classify_pressure(&snapshot, config);
+
             if pressure != prev_pressure || verbose {
                 let standby = snapshot
                     .memory_lists
@@ -179,43 +210,48 @@ pub fn run_watch_loop_with_signal(
                     .map(|m| format_bytes(m.standby_bytes))
                     .unwrap_or_else(|| "n/a".to_string());
                 logger.log(&format!(
-                    "[pressure={pressure}] Avail: {} ({:.1}%) | Commit: {:.1}% | Standby: {} | Compression: {}",
+                    "[pressure={pressure}] Avail: {} ({:.1}%) | Commit: {:.1}% | Standby: {} | Scan: {:.2}ms",
                     format_bytes(snapshot.available_physical_bytes),
                     snapshot.available_percent(),
                     snapshot.commit_percent(),
                     standby,
-                    if snapshot.memory_compression_active { "on" } else { "off" }
+                    scan_duration_us as f64 / 1000.0
                 ));
                 prev_pressure = pressure;
             }
 
-            if let Ok(processes) = list_processes_by_memory() {
-                // Seed last_foreground_seen for newly discovered processes so we don't nap freshly launched apps.
-                let mut alive_pids = HashSet::with_capacity(processes.len());
-                for p in &processes {
-                    alive_pids.insert(p.pid);
-                    last_foreground_seen.entry(p.pid).or_insert(now);
-                }
-                last_foreground_seen.retain(|pid, _| alive_pids.contains(pid));
-                napped_pids.retain(|pid| alive_pids.contains(pid));
+            alive_pids.clear();
+            for p in &processes {
+                alive_pids.insert(p.pid);
+                last_foreground_seen.entry(p.pid).or_insert(now);
+            }
+            last_foreground_seen.retain(|pid, _| alive_pids.contains(pid));
+            napped_pids.retain(|pid| alive_pids.contains(pid));
 
-                // Leak detection across all running processes.
-                let leak_bytes = config.leak_growth_mib_threshold * 1024 * 1024;
-                for w in leak_detector.record_and_detect(
-                    &processes,
-                    config.leak_sample_window,
-                    leak_bytes,
-                ) {
-                    logger.log(&format!(
-                        "[leak-watch] {} (PID {}) grew steadily from {} to {} (+{})",
-                        w.name,
-                        w.pid,
-                        format_bytes(w.start_bytes),
-                        format_bytes(w.current_bytes),
-                        format_bytes(w.growth_bytes)
-                    ));
-                }
+            let leak_bytes = config.leak_growth_mib_threshold * 1024 * 1024;
+            for w in leak_detector.record_and_detect(
+                &processes,
+                config.leak_sample_window,
+                leak_bytes,
+            ) {
+                let msg = format!(
+                    "Leak watch: {} ({}) +{}",
+                    w.name,
+                    w.pid,
+                    format_bytes(w.growth_bytes)
+                );
+                logger.log(&format!(
+                    "[leak-watch] {} (PID {}) grew steadily from {} to {} (+{})",
+                    w.name,
+                    w.pid,
+                    format_bytes(w.start_bytes),
+                    format_bytes(w.current_bytes),
+                    format_bytes(w.growth_bytes)
+                ));
+                last_auto_note = msg;
+            }
 
+            if auto_enabled {
                 let min_ws_bytes = config.min_trim_working_set_mib * 1024 * 1024;
                 let cooldown_ready = last_clean
                     .map(|t| now.duration_since(t).as_secs() >= config.cooldown_secs)
@@ -223,7 +259,6 @@ pub fn run_watch_loop_with_signal(
 
                 match pressure {
                     MemoryPressure::Green => {
-                        // In Green mode, gently App Nap long-idle large background apps (Mac-like lean behavior).
                         if config.enable_app_nap {
                             let mut newly_napped = 0usize;
                             for p in &processes {
@@ -246,10 +281,12 @@ pub fn run_watch_loop_with_signal(
                                     newly_napped += 1;
                                 }
                             }
-                            if newly_napped > 0 && verbose {
-                                logger.log(&format!(
-                                    "[app-nap] Put {newly_napped} idle background process(es) into EcoQoS + Low Memory Priority"
-                                ));
+                            if newly_napped > 0 {
+                                last_auto_note =
+                                    format!("App Nap engaged on {newly_napped} idle app(s)");
+                                if verbose {
+                                    logger.log(&format!("[app-nap] {last_auto_note}"));
+                                }
                             }
                         }
                     }
@@ -263,6 +300,7 @@ pub fn run_watch_loop_with_signal(
                         };
 
                         if cooldown_ready {
+                            let act_start = Instant::now();
                             let mut trimmed = 0usize;
                             let mut napped = 0usize;
 
@@ -302,7 +340,8 @@ pub fn run_watch_loop_with_signal(
                                     .as_ref()
                                     .map(|m| m.standby_bytes)
                                     .unwrap_or(0);
-                                if is_red || standby_bytes >= config.min_standby_mib * 1024 * 1024
+                                if is_red
+                                    || standby_bytes >= config.min_standby_mib * 1024 * 1024
                                 {
                                     let cmd = if is_red {
                                         MemoryListCommand::PurgeStandbyList
@@ -313,11 +352,47 @@ pub fn run_watch_loop_with_signal(
                                 }
                             }
 
+                            trim_self_working_set();
                             last_clean = Some(now);
-                            logger.log(&format!(
-                                "[{pressure}-action] napped={napped}, trimmed={trimmed}, standby_purged={standby_purged}"
-                            ));
+                            let act_ms = act_start.elapsed().as_millis();
+                            last_auto_note = format!(
+                                "{pressure} clean in {act_ms}ms: trimmed {trimmed}, napped {napped}{}",
+                                if standby_purged {
+                                    ", standby purged"
+                                } else {
+                                    ""
+                                }
+                            );
+                            logger.log(&format!("[{pressure}-action] {last_auto_note}"));
                         }
+                    }
+                }
+            }
+
+            if let Some(shared) = &shared_state {
+                if let Ok(mut guard) = shared.lock() {
+                    let g = &mut *guard;
+                    g.top_processes.clear();
+                    for p in processes.iter() {
+                        if !config.is_excluded(&p.name) && p.pid != self_pid {
+                            g.top_processes.push(p.clone());
+                            if g.top_processes.len() >= 7 {
+                                break;
+                            }
+                        }
+                    }
+                    g.leak_pids.clear();
+                    for p in &g.top_processes {
+                        if leak_detector.is_flagged(p.pid) {
+                            g.leak_pids.insert(p.pid);
+                        }
+                    }
+                    g.napped_pids = napped_pids.clone();
+                    g.snapshot = Some(snapshot);
+                    g.pressure = pressure;
+                    g.scan_duration_us = scan_duration_us;
+                    if !last_auto_note.is_empty() {
+                        g.last_auto_note = last_auto_note.clone();
                     }
                 }
             }
@@ -329,7 +404,6 @@ pub fn run_watch_loop_with_signal(
         }
     }
 
-    // Restore all napped processes on shutdown so nothing stays throttled.
     for pid in napped_pids.drain() {
         restore_process_priority(pid);
     }

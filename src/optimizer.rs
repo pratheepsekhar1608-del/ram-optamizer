@@ -1,11 +1,14 @@
 use crate::config::OptimizerConfig;
-use crate::privileges::{enable_privilege, to_wide, OwnedHandle};
+use crate::privileges::{enable_privilege, to_wide, trim_self_working_set, OwnedHandle};
 use crate::telemetry::{
-    capture_system_memory, foreground_pid, list_processes_by_memory, SystemMemorySnapshot,
+    capture_system_memory_fast, foreground_pid, ProcessMemoryInfo, SystemMemorySnapshot,
+    SystemScanner,
 };
 use serde::Serialize;
 use std::ffi::{c_void, CStr};
 use std::mem::size_of;
+use std::sync::OnceLock;
+use std::time::Instant;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows_sys::Win32::System::Threading::{
@@ -28,9 +31,7 @@ pub enum MemoryListCommand {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppNapTier {
-    /// Mild background throttling (macOS App Nap equivalent): Low Memory Priority + EcoQoS.
     Low,
-    /// Aggressive throttling under Red memory pressure: Very Low Memory Priority + EcoQoS.
     VeryLow,
 }
 
@@ -39,6 +40,21 @@ type NtSetSystemInformationFn = unsafe extern "system" fn(
     system_information: *mut c_void,
     system_information_length: u32,
 ) -> i32;
+
+static NT_SET_SYS_INFO: OnceLock<Option<NtSetSystemInformationFn>> = OnceLock::new();
+
+fn nt_set_system_information() -> Option<NtSetSystemInformationFn> {
+    *NT_SET_SYS_INFO.get_or_init(|| unsafe {
+        let ntdll_name = to_wide("ntdll.dll");
+        let ntdll = GetModuleHandleW(ntdll_name.as_ptr());
+        if ntdll.is_null() {
+            return None;
+        }
+        let proc_name = CStr::from_bytes_with_nul_unchecked(b"NtSetSystemInformation\0");
+        let proc_addr = GetProcAddress(ntdll, proc_name.as_ptr().cast::<u8>())?;
+        Some(std::mem::transmute::<_, NtSetSystemInformationFn>(proc_addr))
+    })
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TrimReport {
@@ -59,11 +75,11 @@ pub struct CleanSummary {
     pub standby_purged: bool,
     pub standby_error: Option<String>,
     pub modified_flushed: bool,
+    pub elapsed_ms: u64,
 }
 
 /// Puts an idle background process into macOS-style App Nap using Windows EcoQoS
-/// (`ProcessPowerThrottling`) and lowered page priority (`ProcessMemoryPriority`),
-/// signaling the kernel to compress/reclaim its inactive pages before active apps.
+/// (`ProcessPowerThrottling`) and lowered page priority (`ProcessMemoryPriority`).
 pub fn set_process_app_nap(pid: u32, tier: AppNapTier) -> bool {
     let mem_prio = match tier {
         AppNapTier::Low => MEMORY_PRIORITY_LOW as u32,
@@ -72,8 +88,7 @@ pub fn set_process_app_nap(pid: u32, tier: AppNapTier) -> bool {
     apply_process_qos_and_priority(pid, true, mem_prio)
 }
 
-/// Immediately restores normal CPU and Memory Priority when a process returns to the
-/// foreground or when the daemon exits.
+/// Restores normal CPU and Memory Priority when a process returns to the foreground or on exit.
 pub fn restore_process_priority(pid: u32) -> bool {
     apply_process_qos_and_priority(pid, false, MEMORY_PRIORITY_NORMAL as u32)
 }
@@ -136,13 +151,13 @@ pub fn trim_single_process(pid: u32) -> bool {
     }
 }
 
-/// Safely trims working sets of eligible background processes.
-pub fn trim_idle_working_sets(
+/// Fast working-set trim over an already-scanned process slice (zero extra enumeration).
+pub fn trim_processes_from_slice(
+    processes: &[ProcessMemoryInfo],
     config: &OptimizerConfig,
     include_foreground: bool,
     dry_run: bool,
-) -> Result<TrimReport, String> {
-    let processes = list_processes_by_memory()?;
+) -> TrimReport {
     let fg_pid = foreground_pid();
     let current_pid = std::process::id();
     let min_ws_bytes = config.min_trim_working_set_mib * 1024 * 1024;
@@ -173,11 +188,15 @@ pub fn trim_idle_working_sets(
             continue;
         }
 
+        let reclaim_est = proc_info
+            .working_set_bytes
+            .saturating_sub(proc_info.private_bytes);
+
         if dry_run {
             report.trimmed_processes += 1;
             report.estimated_ws_freed_bytes = report
                 .estimated_ws_freed_bytes
-                .saturating_add(proc_info.working_set_bytes.saturating_sub(proc_info.private_bytes));
+                .saturating_add(reclaim_est);
             continue;
         }
 
@@ -185,34 +204,23 @@ pub fn trim_idle_working_sets(
             report.trimmed_processes += 1;
             report.estimated_ws_freed_bytes = report
                 .estimated_ws_freed_bytes
-                .saturating_add(proc_info.working_set_bytes.saturating_sub(proc_info.private_bytes));
+                .saturating_add(reclaim_est);
         } else {
             report.access_denied += 1;
         }
     }
 
-    Ok(report)
+    report
 }
 
 /// Executes a `SYSTEM_MEMORY_LIST_COMMAND` via `NtSetSystemInformation`.
-/// Requires Administrator privileges (`SeProfileSingleProcessPrivilege`).
 pub fn execute_memory_list_command(cmd: MemoryListCommand) -> Result<(), String> {
     enable_privilege("SeProfileSingleProcessPrivilege")?;
 
+    let nt_set = nt_set_system_information()
+        .ok_or_else(|| "NtSetSystemInformation not found in ntdll.dll".to_string())?;
+
     unsafe {
-        let ntdll_name = to_wide("ntdll.dll");
-        let ntdll = GetModuleHandleW(ntdll_name.as_ptr());
-        if ntdll.is_null() {
-            return Err("Failed to locate ntdll.dll".to_string());
-        }
-
-        let proc_name = CStr::from_bytes_with_nul_unchecked(b"NtSetSystemInformation\0");
-        let proc_addr = GetProcAddress(ntdll, proc_name.as_ptr().cast::<u8>());
-        let Some(func) = proc_addr else {
-            return Err("NtSetSystemInformation not found in ntdll.dll".to_string());
-        };
-        let nt_set: NtSetSystemInformationFn = std::mem::transmute(func);
-
         let mut command = cmd as i32;
         let status = nt_set(
             SYSTEM_MEMORY_LIST_INFORMATION_CLASS,
@@ -230,7 +238,7 @@ pub fn execute_memory_list_command(cmd: MemoryListCommand) -> Result<(), String>
     Ok(())
 }
 
-/// Runs a coordinated clean pass: optional working-set trim, optional modified flush, and optional Standby List purge.
+/// Runs a coordinated clean pass using a single-syscall `SystemScanner`.
 pub fn run_clean_cycle(
     config: &OptimizerConfig,
     trim_working_sets: bool,
@@ -240,10 +248,19 @@ pub fn run_clean_cycle(
     include_foreground: bool,
     dry_run: bool,
 ) -> Result<CleanSummary, String> {
-    let before = capture_system_memory()?;
+    let start = Instant::now();
+    let mut scanner = SystemScanner::new();
+    let mut procs = Vec::with_capacity(512);
+    let compression = scanner.scan_processes_into(&mut procs).unwrap_or(false);
+    let before = capture_system_memory_fast(compression)?;
 
     let trim_report = if trim_working_sets {
-        Some(trim_idle_working_sets(config, include_foreground, dry_run)?)
+        Some(trim_processes_from_slice(
+            &procs,
+            config,
+            include_foreground,
+            dry_run,
+        ))
     } else {
         None
     };
@@ -274,7 +291,11 @@ pub fn run_clean_cycle(
         }
     }
 
-    let after = capture_system_memory()?;
+    if !dry_run {
+        trim_self_working_set();
+    }
+
+    let after = capture_system_memory_fast(compression)?;
 
     Ok(CleanSummary {
         before,
@@ -283,5 +304,6 @@ pub fn run_clean_cycle(
         standby_purged,
         standby_error,
         modified_flushed,
+        elapsed_ms: start.elapsed().as_millis() as u64,
     })
 }

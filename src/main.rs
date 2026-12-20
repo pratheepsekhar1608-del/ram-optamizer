@@ -262,7 +262,11 @@ fn run() -> Result<(), String> {
                 .after
                 .available_physical_bytes
                 .saturating_sub(summary.before.available_physical_bytes);
-            println!("=== Clean Summary {} ===", if dry_run { "(DRY RUN)" } else { "" });
+            println!(
+                "=== Clean Summary {} ({} ms) ===",
+                if dry_run { "(DRY RUN)" } else { "" },
+                summary.elapsed_ms
+            );
             println!(
                 "Available RAM: {} -> {} (+{})",
                 format_bytes(summary.before.available_physical_bytes),
@@ -320,6 +324,7 @@ fn run() -> Result<(), String> {
             minimized,
             log_file,
         } => {
+            detach_owned_console();
             run_tray_app(cfg, minimized, log_file)?;
         }
 
@@ -401,5 +406,19 @@ fn truncate_name(name: &str, max_len: usize) -> String {
         let mut s: String = name.chars().take(max_len.saturating_sub(3)).collect();
         s.push_str("...");
         s
+    }
+}
+
+/// If launched by double-clicking in Explorer (this process is the sole owner of its console),
+/// detaches the console window immediately so only the minimal UI/tray appears.
+fn detach_owned_console() {
+    extern "system" {
+        fn GetConsoleProcessList(lpdwProcessList: *mut u32, dwProcessCount: u32) -> u32;
+    }
+    unsafe {
+        let mut pids = [0u32; 2];
+        if GetConsoleProcessList(pids.as_mut_ptr(), 2) == 1 {
+            windows_sys::Win32::System::Console::FreeConsole();
+        }
     }
 }

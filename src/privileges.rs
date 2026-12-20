@@ -8,16 +8,11 @@ use windows_sys::Win32::Security::{
     LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION,
     TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
+use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// RAII wrapper for a Win32 `HANDLE` that closes it automatically on drop.
 pub struct OwnedHandle(pub HANDLE);
-
-impl OwnedHandle {
-    pub fn raw(&self) -> HANDLE {
-        self.0
-    }
-}
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -26,6 +21,13 @@ impl Drop for OwnedHandle {
                 CloseHandle(self.0);
             }
         }
+    }
+}
+
+/// Keeps `ram-optimizer.exe`'s own memory working set lean after scans/cleans.
+pub fn trim_self_working_set() {
+    unsafe {
+        EmptyWorkingSet(GetCurrentProcess());
     }
 }
 
